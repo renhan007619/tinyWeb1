@@ -19,7 +19,7 @@
 // API 接口列表：
 //   GET  /api/focus/review/editable → 评价弹窗初始状态（今天/昨天的日期、评级、是否可评）
 //   POST /api/focus/review          → 提交/修改某天评级（服务端权威校验评价窗口）
-//   GET  /api/focus/reviews         → 指定日期范围内的全部评级（柱状图柱顶标注用）
+//   GET  /api/focus/reviews         → 指定日期范围内的全部评级（柱状图 tooltip 显示用）
 //
 // 数据流向：
 //   前端 fetch() → Go HTTP handler → GORM 查询 → MySQL(study_sessions) → JSON 响应
@@ -206,7 +206,7 @@ func SaveReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	userID := getUserID(r)
 
 	// 当天所有专注记录行同步更新为同一评级
@@ -259,7 +259,7 @@ func GetReviewsRange(w http.ResponseWriter, r *http.Request) {
 
 	// 按天去重：同天全部行评级一致（写评价时同步更新），DISTINCT 只用于剔除多行重复
 	// （不能 GROUP BY date + MAX：六档取值 low/medium_low/... 的字典序与档位高低不一致）
-	rows, err := db.GetDB().Model(&model.StudySession{}).
+	rows, err := db.FromRequest(r).Model(&model.StudySession{}).
 		Select("DISTINCT date, completion_level AS level").
 		Where("user_id = ? AND date >= ? AND date <= ? AND completion_level IS NOT NULL",
 			getUserID(r), startDate, endDate).

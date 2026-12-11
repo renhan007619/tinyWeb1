@@ -8527,7 +8527,7 @@
             _reviewState: null,
             _reviewEventsBound: false,
 
-            // ---- 每日完成度六档（由低到高），弹窗按钮/柱顶标注/映射统一走这里 ----
+            // ---- 每日完成度六档（由低到高），评价弹窗按钮/中文映射统一走这里 ----
             _reviewLevels: [
                 { code: 'low', cn: '低' },
                 { code: 'medium_low', cn: '中低' },
@@ -8919,8 +8919,12 @@
                         // 构建日期标签和数据（根据当前周次偏移）
                         var dayLabels = [];
                         var dayData = [];
-                        // 每根柱子的完成度标注状态：null=不标注 / ''=有记录未评(显示"未") / low|medium|high
+                        // 每根柱子的完成度评级状态：null=无记录 / ''=有记录未评 / low|medium|high
+                        // （只用于 tooltip，柱顶已改成显示当天主导标签）
                         var dayLevels = [];
+                        // 每根柱子的主导标签（当天专注时长最多的标签）：{tag, color} 或 null
+                        // 柱顶那行字用它代替原来的完成度（低/中低/中/中高/高）
+                        var dayTopTags = [];
                         
                         // 使用已计算的 weekDates 生成标签和数据（周一到周日）
                         for (var i = 0; i < 7; i++) {
@@ -8929,6 +8933,7 @@
                             dayLabels.push(shortLabel);
                             dayData.push(0); // 默认0，后面再填充实际数据
                             dayLevels.push(null);
+                            dayTopTags.push(null);
                         }
 
                         // 处理返回的数据
@@ -8956,6 +8961,13 @@
                                 });
                                 if (found) {
                                     dayData[j] = Math.round(found.total_seconds / 60);
+                                    // 当天主导标签（后端按"日期+标签"聚合后取时长最多的那个）
+                                    if (found.top_tag) {
+                                        dayTopTags[j] = {
+                                            tag: found.top_tag,
+                                            color: found.top_tag_color || '#6c5ce7'
+                                        };
+                                    }
                                 }
                             }
                         }
@@ -8999,13 +9011,13 @@
                         
                         var ctx = document.getElementById('focusBarChart').getContext('2d');
                         
-                        // 创建自定义插件：柱顶显示专注数字 + 完成度标注（未/低/中/高）+ 平均值虚线
+                        // 创建自定义插件：柱顶显示专注数字 + 当天主导标签 + 平均值虚线
                         var numberLabelPlugin = {
                             id: 'numberLabels',
                             afterDatasetsDraw: function(chart) {
                                 var ctx2 = chart.ctx;
                                 
-                                // 逐柱绘制：数字开关只控制数字；完成度标注（未/低/中/高）始终显示
+                                // 逐柱绘制：数字开关只控制数字；主导标签始终显示
                                 chart.data.datasets.forEach(function(dataset, i) {
                                         var meta = chart.getDatasetMeta(i);
                                         meta.data.forEach(function(bar, index) {
@@ -9020,19 +9032,22 @@
                                                 ctx2.restore();
                                             }
 
-                                            // 每日完成度标注（画在柱顶数字上方第二行）：
-                                            // 已评 → 高/中/低；有记录未评 → 未；无记录无评价 → 不画
-                                            var lv = (self._currentDayLevels && index < self._currentDayLevels.length)
-                                                ? self._currentDayLevels[index] : null;
-                                            if (lv !== null && lv !== undefined) {
-                                                var lvText = lv === '' ? '未' : (self._levelCN[lv] || lv);
-                                                var lvColor = self._levelColors[lv] || textColor;
+                                            // 柱顶第二行：当天专注时长最多的标签
+                                            //（原先这里是"完成度评价"低/中低/中/中高/高——用两个字概括一整天
+                                            // 让人觉得被简化了，改成标这天实际在学什么；完成度仍保留在 tooltip 里）
+                                            var tt = (dayTopTags && index < dayTopTags.length) ? dayTopTags[index] : null;
+                                            if (tt && tt.tag) {
                                                 ctx2.save();
-                                                ctx2.fillStyle = lvColor;
+                                                ctx2.fillStyle = tt.color || textColor;
                                                 ctx2.font = '9px "Noto Sans SC", sans-serif';
                                                 ctx2.textAlign = 'center';
                                                 ctx2.textBaseline = 'bottom';
-                                                ctx2.fillText(lvText, bar.x, bar.y - 22);
+                                                // 一根柱子只有 40px 左右宽，长标签按像素宽度裁成 "Go语言…"
+                                                var slotW = chart.scales.x.width / dayLabels.length;
+                                                var fitTag = self._fitBarLabel(ctx2, tt.tag, Math.max(20, slotW - 6));
+                                                // 上面画了分钟数字就把标签顶上去，没画数字就贴着柱顶
+                                                var tagY = (self._showNumbers && value > 0) ? (bar.y - 20) : (bar.y - 3);
+                                                if (fitTag) ctx2.fillText(fitTag, bar.x, tagY);
                                                 ctx2.restore();
                                             }
                                         });
@@ -9082,7 +9097,7 @@
                                 scales: {
                                     y: {
                                         beginAtZero: true,
-                                        grace: '30%', // 顶部留出柱顶数字+完成度两行标注的空间
+                                        grace: '30%', // 顶部留出柱顶数字+主导标签两行标注的空间
                                         grid: { color: gridColor },
                                         ticks: { color: textColor, font: { size: 10 } }
                                     },
@@ -9097,11 +9112,15 @@
                                         callbacks: {
                                             label: function(ctx) {
                                                 var mins = ctx.parsed.y;
+                                                var tt = (dayTopTags && ctx.dataIndex < dayTopTags.length)
+                                                    ? dayTopTags[ctx.dataIndex] : null;
+                                                var extra = '';
+                                                if (tt && tt.tag) extra += ' · 主要标签：' + tt.tag;
+                                                // 完成度不再画在柱顶，但完整信息仍留在 tooltip 里
                                                 var lv = (self._currentDayLevels && ctx.dataIndex < self._currentDayLevels.length)
                                                     ? self._currentDayLevels[ctx.dataIndex] : null;
-                                                var extra = '';
-                                                if (lv === '') extra = ' · 完成度：未评';
-                                                else if (lv && self._levelCN[lv]) extra = ' · 完成度：' + self._levelCN[lv];
+                                                if (lv === '') extra += ' · 完成度：未评';
+                                                else if (lv && self._levelCN[lv]) extra += ' · 完成度：' + self._levelCN[lv];
                                                 return mins + '分钟' + extra;
                                             }
                                         }
@@ -9114,7 +9133,7 @@
                         // 绑定平均值和数字开关按钮事件（只绑定一次）
                         self._bindToggleEvents();
 
-                        // ---- 异步拉取该周每日完成度评级，刷新柱顶标注（未/低/中/高）----
+                        // ---- 异步拉取该周每日完成度评级（柱顶不再画，只用于 tooltip）----
                         // 评级来自独立接口，渲染完成后一帧补上，避免拖慢柱高数据首屏
                         var reviewApiUrl = self.API_BASE + '/api/focus/reviews?start=' + startDateStr + '&end=' + endDateStr;
                         AuthManager.fetchWithAuth(reviewApiUrl)
@@ -9201,6 +9220,20 @@
                 });
                 
                 this._toggleEventsBound = true;
+            },
+
+            // ---- 柱顶文字按像素宽度裁剪 ----
+            // 一根柱子只有 40px 左右宽，而标签名可能是"Go语言开发"这种长串。
+            // 这里逐字裁到 maxWidth 以内，末尾补"…"；一个字都放不下就返回空串（干脆不画）。
+            // 注意：调用前必须已经设置好 ctx 的 font，否则 measureText 量的是默认字体。
+            _fitBarLabel: function(ctx, text, maxWidth) {
+                if (!text) return '';
+                if (ctx.measureText(text).width <= maxWidth) return text;
+                var s = text;
+                while (s.length > 0 && ctx.measureText(s + '…').width > maxWidth) {
+                    s = s.slice(0, -1);
+                }
+                return s.length > 0 ? s + '…' : '';
             },
 
             // ---- 无数据时绘制空条形图 ----

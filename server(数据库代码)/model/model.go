@@ -363,6 +363,13 @@ type PageResponse struct {
 //   - TagColor 前端用于区分不同标签的显示颜色
 //   - Date 单独存日期字符串，避免每次查询都要从 started_at 提取日期
 //
+// 【索引·面试重点】为什么是联合索引 (user_id, date) 而不是两个单列索引：
+//   所有核心查询都是 WHERE user_id = ? AND date [= | >= | <=] ?（见 focus.go GetTodayFocus / GetFocusSummary）。
+//   两个单列索引时 MySQL 优化器通常只选一个，另一列靠回表过滤；
+//   联合索引一次定位到 (user_id, date) 的区间，date 的范围查询也能用上（user_id 等值列在前）。
+//   为什么 user_id 在前：等值列放前面、范围列放后面，反过来 (date, user_id) 在 date 范围查询后 user_id 就用不上了。
+//   验证方式：EXPLAIN 前后对比 key / type / rows 三列。
+//
 // 数据库表结构（由 GORM AutoMigrate 自动创建）：
 //
 //	| 列名       | 类型          | 说明                        |
@@ -371,19 +378,21 @@ type PageResponse struct {
 //	| created_at | datetime(3)   | 创建时间                    |
 //	| updated_at | datetime(3)   | 更新时间                    |
 //	| deleted_at | datetime(3)   | 软删除时间                  |
-//	| user_id    | bigint unsigned| 关联用户ID（索引）           |
+//	| user_id    | bigint unsigned| 关联用户ID（联合索引第1列）  |
 //	| duration   | int           | 专注秒数（如1500=25分钟）    |
-//	| date       | date          | 日期 YYYY-MM-DD（索引）      |
+//	| date       | date          | 日期 YYYY-MM-DD（联合索引第2列）|
 //	| started_at | datetime(3)   | 开始专注的时间               |
 //	| tag        | varchar(50)   | 标签名（如"Go语言开发"）      |
 //	| tag_color  | varchar(7)    | 标签颜色（如"#FF6B6B"）      |
 //	| completion_level | varchar(20)| 当天完成度 六档：low/medium_low/medium/medium_high/high/very_high（按天同步，NULL=未评）|
 type StudySession struct {
 	gorm.Model
-	UserID           uint      `gorm:"index;not null" json:"user_id"`                      // 关联用户ID
-	Duration         int       `gorm:"not null" json:"duration"`                           // 本次专注秒数
-	Date             string    `gorm:"type:date;index;not null" json:"date"`               // 日期 YYYY-MM-DD
-	StartedAt        time.Time `gorm:"not null" json:"started_at"`                         // 开始时间
+	// 联合索引 idx_user_date：priority 决定列顺序，1 在前
+	UserID    uint      `gorm:"index:idx_user_date,priority:1;not null" json:"user_id"`                     // 关联用户ID
+	Duration  int       `gorm:"not null" json:"duration"`                                                      // 本次专注秒数
+	Date      string    `gorm:"index:idx_user_date,priority:2;type:date;not null" json:"date"`                // 日期 YYYY-MM-DD
+	StartedAt time.Time `gorm:"not null" json:"started_at"`                                                    // 开始时间
+	// tag 单列索引保留：按标签筛选/分组时用；它不在联合索引里，必须单独存在
 	Tag              string    `gorm:"type:varchar(50);index;not null" json:"tag"`         // 标签名
 	TagColor         string    `gorm:"type:varchar(7);default:'#6C5CE7'" json:"tag_color"` // 标签颜色
 	CompletionLevel  string    `gorm:"type:varchar(20);index;default:NULL" json:"completion_level,omitempty"` // 当日完成度（任务完成度评价功能新增；NULL=未评，default:NULL 保证新记录写入 NULL 而非空串；varchar(20)：六档最长值 medium_high 为 11 字符，varchar(10) 会写入失败）
@@ -462,7 +471,7 @@ type ReviewEditableResponse struct {
 }
 
 // ReviewRangeResponse 指定日期范围内的完成度评级列表
-// GET /api/focus/reviews?start=..&end=.. 返回的数据（柱状图柱顶标注用）
+// GET /api/focus/reviews?start=..&end=.. 返回的数据（柱状图 tooltip 显示用）
 // 只包含已评价的日期，未评价的日期由前端根据"是否有专注记录"决定是否标注"未"
 type ReviewRangeResponse struct {
 	Items []ReviewItem `json:"items"`
@@ -587,11 +596,15 @@ type FocusSummaryResponse struct {
 }
 
 // DailyStatItem 单日统计项
+// TopTag / TopTagColor 是"当天专注时长最多的那个标签"，供柱状图柱顶标注使用
+// （原先柱顶标的是"当日任务完成度评价"，用户反馈用两个字概括一整天不舒服，改为标主导标签）
 type DailyStatItem struct {
 	Date           string `json:"date"`            // 日期 YYYY-MM-DD
 	TotalSeconds   int64  `json:"total_seconds"`   // 当日总秒数
 	TotalFormatted string `json:"total_formatted"` // 格式化时长
 	SessionCount   int64  `json:"session_count"`   // 当日专注次数
+	TopTag         string `json:"top_tag"`         // 当日专注时长最多的标签名（当天无记录时为空串）
+	TopTagColor    string `json:"top_tag_color"`   // 该标签的颜色（前端柱顶文字用它上色）
 }
 
 // FocusHistoryResponse 某日详细记录响应

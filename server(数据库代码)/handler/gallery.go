@@ -155,10 +155,16 @@ func processUpload(file *multipart.FileHeader, userID uint, userDir, today, desc
 		FileSize: file.Size, MimeType: mimeType, UploadDate: today,
 		Description: desc, Tags: tags,
 	}
+	// processUpload 没有请求上下文参数，用 GetDB()；只是一条主键 INSERT，不涉及慢查询
 	if err := db.GetDB().Create(&img).Error; err != nil {
 		os.Remove(absPath)
 		return nil, err
 	}
+
+	// 入库成功后，异步调用视觉模型补全 description / tags / ocr_text
+	// 该函数立即返回，不阻塞上传响应；未配置 DEEPSEEK_API_KEY 时内部会静默跳过
+	// 传 absPath（绝对路径）而非 relPath，因为识别需要从磁盘读取图片内容
+	ScheduleImageAnalysis(img.ID, absPath, mimeType, desc, tags)
 
 	return &model.UploadImageResponse{ID: img.ID, FilePath: relPath, UploadDate: today}, nil
 }
@@ -188,7 +194,7 @@ func GetImageList(w http.ResponseWriter, r *http.Request) {
 		pageSize = 100
 	}
 
-	query := db.GetDB().Model(&model.GalleryImage{}).
+	query := db.FromRequest(r).Model(&model.GalleryImage{}).
 		Where("user_id = ? AND is_deleted = ?", userID, false)
 	if date != "" {
 		query = query.Where("upload_date = ?", date)
@@ -222,7 +228,7 @@ func GetImagesByDate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var dates []string
-	db.GetDB().Model(&model.GalleryImage{}).
+	db.FromRequest(r).Model(&model.GalleryImage{}).
 		Select("DISTINCT upload_date").
 		Where("user_id = ? AND is_deleted = ?", userID, false).
 		Order("upload_date DESC").Pluck("upload_date", &dates)
@@ -230,7 +236,7 @@ func GetImagesByDate(w http.ResponseWriter, r *http.Request) {
 	var groups []model.DateGroupItem
 	for _, d := range dates {
 		var imgs []model.GalleryImage
-		db.GetDB().Where("user_id = ? AND upload_date = ? AND is_deleted = ?", userID, d, false).
+		db.FromRequest(r).Where("user_id = ? AND upload_date = ? AND is_deleted = ?", userID, d, false).
 			Order("created_at DESC").Find(&imgs)
 
 		items := make([]model.GalleryImageItem, len(imgs))
@@ -262,7 +268,7 @@ func DeleteImage(w http.ResponseWriter, r *http.Request) {
 	id := extractID(r.URL.Path, "/api/gallery/images/")
 	now := time.Now()
 
-	result := db.GetDB().Model(&model.GalleryImage{}).
+	result := db.FromRequest(r).Model(&model.GalleryImage{}).
 		Where("id = ? AND user_id = ?", id, userID).
 		Updates(map[string]interface{}{"is_deleted": true, "deleted_time": now})
 
@@ -303,7 +309,7 @@ func UpdateImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result := db.GetDB().Model(&model.GalleryImage{}).
+	result := db.FromRequest(r).Model(&model.GalleryImage{}).
 		Where("id = ? AND user_id = ?", id, userID).Updates(updates)
 
 	if result.RowsAffected == 0 {
@@ -321,12 +327,12 @@ func UpdateImage(w http.ResponseWriter, r *http.Request) {
 func GetAlbumList(w http.ResponseWriter, r *http.Request) {
 	userID := getGalleryUserID(r)
 	var albums []model.GalleryAlbum
-	db.GetDB().Where("user_id = ?", userID).Order("created_at DESC").Find(&albums)
+	db.FromRequest(r).Where("user_id = ?", userID).Order("created_at DESC").Find(&albums)
 
 	resp := make([]model.AlbumResponse, len(albums))
 	for i, a := range albums {
 		var count int64
-		db.GetDB().Model(&model.GalleryImage{}).Where("album_id = ?", a.ID).Count(&count)
+		db.FromRequest(r).Model(&model.GalleryImage{}).Where("album_id = ?", a.ID).Count(&count)
 		resp[i] = model.AlbumResponse{
 			ID: a.ID, Name: a.Name, Description: a.Description,
 			ImageCount: count, CreatedAt: a.CreatedAt.Format("2006-01-02 15:04:05"),
@@ -351,7 +357,7 @@ func CreateAlbum(w http.ResponseWriter, r *http.Request) {
 	}
 
 	album := model.GalleryAlbum{UserID: userID, Name: req.Name, Description: req.Description}
-	db.GetDB().Create(&album)
+	db.FromRequest(r).Create(&album)
 
 	sendJSON(w, 201, model.SuccessResponse(model.AlbumResponse{
 		ID: album.ID, Name: album.Name, CreatedAt: album.CreatedAt.Format("2006-01-02 15:04:05"),
@@ -376,7 +382,7 @@ func UpdateAlbum(w http.ResponseWriter, r *http.Request) {
 	}
 	updates["description"] = req.Description
 
-	result := db.GetDB().Model(&model.GalleryAlbum{}).
+	result := db.FromRequest(r).Model(&model.GalleryAlbum{}).
 		Where("id = ? AND user_id = ?", id, userID).Updates(updates)
 
 	if result.RowsAffected == 0 {
@@ -396,12 +402,12 @@ func DeleteAlbum(w http.ResponseWriter, r *http.Request) {
 	id := extractID(r.URL.Path, "/api/gallery/albums/")
 
 	// 将专辑内图片设为未分类
-	db.GetDB().Model(&model.GalleryImage{}).
+	db.FromRequest(r).Model(&model.GalleryImage{}).
 		Where("album_id = ? AND user_id = ?", id, userID).
 		Update("album_id", nil)
 
 	// 删除专辑
-	result := db.GetDB().Where("id = ? AND user_id = ?", id, userID).
+	result := db.FromRequest(r).Where("id = ? AND user_id = ?", id, userID).
 		Delete(&model.GalleryAlbum{})
 
 	if result.RowsAffected == 0 {
@@ -437,7 +443,7 @@ func MoveImagesToAlbum(w http.ResponseWriter, r *http.Request) {
 	// 验证目标album是否存在（如果指定了）
 	if req.AlbumID != nil {
 		var count int64
-		db.GetDB().Model(&model.GalleryAlbum{}).Where("id = ? AND user_id = ?", *req.AlbumID, userID).Count(&count)
+		db.FromRequest(r).Model(&model.GalleryAlbum{}).Where("id = ? AND user_id = ?", *req.AlbumID, userID).Count(&count)
 		if count == 0 {
 			sendJSON(w, 404, model.ErrorResponse(404, "目标专辑不存在"))
 			return
@@ -445,7 +451,7 @@ func MoveImagesToAlbum(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 执行批量更新
-	result := db.GetDB().Model(&model.GalleryImage{}).
+	result := db.FromRequest(r).Model(&model.GalleryImage{}).
 		Where("id IN ? AND user_id = ? AND is_deleted = ?", req.IDs, userID, false).
 		Update("album_id", req.AlbumID)
 
@@ -478,7 +484,7 @@ func GetRecycleBin(w http.ResponseWriter, r *http.Request) {
 	// 查询30天内的已删除图片
 	thirtyDaysAgo := time.Now().AddDate(0, 0, -30)
 
-	query := db.GetDB().Model(&model.GalleryImage{}).
+	query := db.FromRequest(r).Model(&model.GalleryImage{}).
 		Where("user_id = ? AND is_deleted = ? AND deleted_time > ?", userID, true, thirtyDaysAgo)
 
 	var total int64
@@ -494,7 +500,7 @@ func GetRecycleBin(w http.ResponseWriter, r *http.Request) {
 
 	// 查询总共将删除多少图片（超过30天的）
 	var willDeleteCount int64
-	db.GetDB().Model(&model.GalleryImage{}).
+	db.FromRequest(r).Model(&model.GalleryImage{}).
 		Where("user_id = ? AND is_deleted = ? AND deleted_time <= ?", userID, true, thirtyDaysAgo).
 		Count(&willDeleteCount)
 
@@ -521,7 +527,7 @@ func RestoreImage(w http.ResponseWriter, r *http.Request) {
 	// 去掉 /restore 后缀
 	id = strings.TrimSuffix(id, "/restore")
 
-	result := db.GetDB().Model(&model.GalleryImage{}).
+	result := db.FromRequest(r).Model(&model.GalleryImage{}).
 		Where("id = ? AND user_id = ? AND is_deleted = ?", id, userID, true).
 		Updates(map[string]interface{}{
 			"is_deleted":   false,
@@ -546,7 +552,7 @@ func PermanentDelete(w http.ResponseWriter, r *http.Request) {
 
 	// 查询图片信息
 	var img model.GalleryImage
-	if err := db.GetDB().Where("id = ? AND user_id = ?", id, userID).First(&img).Error; err != nil {
+	if err := db.FromRequest(r).Where("id = ? AND user_id = ?", id, userID).First(&img).Error; err != nil {
 		sendJSON(w, 404, model.ErrorResponse(404, "图片不存在"))
 		return
 	}
@@ -559,7 +565,7 @@ func PermanentDelete(w http.ResponseWriter, r *http.Request) {
 	os.Remove(thumbPath)
 
 	// 删除数据库记录
-	db.GetDB().Unscoped().Delete(&img)
+	db.FromRequest(r).Unscoped().Delete(&img)
 
 	sendJSON(w, 200, model.SuccessResponse(map[string]string{"message": "已永久删除"}))
 }

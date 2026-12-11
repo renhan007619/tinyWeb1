@@ -15,9 +15,12 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"time"
 
+	"tinyweb1/cache"
 	"tinyweb1/middleware"
 	"tinyweb1/model"
 
@@ -53,7 +56,7 @@ func SaveScoreHandler(h *GameHandler, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 创建得分记录
+	// 创建得分记录（MySQL 是唯一真相，先落库）
 	score := model.FlappyBirdScore{
 		UserID:   userID.(uint),
 		Score:    req.Score,
@@ -61,9 +64,15 @@ func SaveScoreHandler(h *GameHandler, w http.ResponseWriter, r *http.Request) {
 		PlayedAt: time.Now(),
 	}
 
-	if err := h.DB.Create(&score).Error; err != nil {
+	if err := h.DB.WithContext(r.Context()).Create(&score).Error; err != nil {
 		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "保存得分失败"))
 		return
+	}
+
+	// 同步排行榜 ZSet（只在该用户新高分时更新）。
+	// Redis 失败不影响"得分已保存"这个事实——下次读排行榜发现 ZSet 为空会自动从 MySQL 重建
+	if err := cache.UpdateScore(score.UserID, score.Score); err != nil && !errors.Is(err, cache.ErrRedisUnavailable) {
+		log.Printf("⚠️  排行榜 ZSet 更新失败（下次读取时重建）: %v", err)
 	}
 
 	sendJSON(w, http.StatusOK, model.SuccessResponse(map[string]interface{}{
@@ -72,21 +81,90 @@ func SaveScoreHandler(h *GameHandler, w http.ResponseWriter, r *http.Request) {
 	}))
 }
 
-// GetLeaderboardHandler 获取排行榜HTTP处理器（公开接口，无需登录）
-func GetLeaderboardHandler(h *GameHandler, w http.ResponseWriter, r *http.Request) {
-	// 从JWT上下文中获取用户ID（可能未登录）
-	userID := r.Context().Value(middleware.UserIDKey)
-	uid := uint(0)
-	isLoggedIn := false
-	if userID != nil {
-		uid = userID.(uint)
-		isLoggedIn = true
+// loadGlobalTop10 取全服 Top10，三级策略：
+//  1. Redis ZSet 命中 → 按 N 个 userID 回 MySQL 补明细（最快）
+//  2. ZSet 为空（Redis 刚启动）→ 从 MySQL GROUP BY 重建 ZSet，再读一次
+//  3. Redis 不可用 → 原来的 LEFT JOIN 查询（功能不受影响）
+func (h *GameHandler) loadGlobalTop10(r *http.Request) []model.ScoreItem {
+	if cache.Enabled() {
+		entries, ok := cache.TopN(10)
+		if !ok {
+			h.rebuildLeaderboard(r)
+			entries, ok = cache.TopN(10)
+		}
+		if ok {
+			return h.fillTop10Details(r, entries)
+		}
+	}
+	return h.loadGlobalTop10FromDB(r)
+}
+
+// fillTop10Details ZSet 只知道"谁在前 10、分数多少"，
+// 用户名 / 游戏时长 / 游戏时间要按这 10 个 ID 回 MySQL 补——走 user_id 索引，很快
+func (h *GameHandler) fillTop10Details(r *http.Request, entries []cache.LeaderboardEntry) []model.ScoreItem {
+	database := h.DB.WithContext(r.Context())
+	ids := make([]uint, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.UserID)
 	}
 
-	// 1. 获取全服Top10 - 每个用户只显示最好成绩
-	// 使用LEFT JOIN排除法：找到没有被更高分超越的记录
-	var globalTop10 []model.ScoreItem
-	err := h.DB.Raw(`
+	// 每个用户的最高分那条：按 score DESC 排序后，每个 userID 出现的第一条就是
+	var rows []model.FlappyBirdScore
+	database.Where("user_id IN ?", ids).Order("score DESC, played_at ASC").Find(&rows)
+	best := make(map[uint]model.FlappyBirdScore, len(ids))
+	for _, row := range rows {
+		if _, seen := best[row.UserID]; !seen {
+			best[row.UserID] = row
+		}
+	}
+
+	var users []model.User
+	database.Select("id, username").Where("id IN ?", ids).Find(&users)
+	names := make(map[uint]string, len(users))
+	for _, u := range users {
+		names[u.ID] = u.Username
+	}
+
+	out := make([]model.ScoreItem, 0, len(entries))
+	for i, e := range entries {
+		b := best[e.UserID]
+		out = append(out, model.ScoreItem{
+			Username: names[e.UserID],
+			Score:    e.Score,
+			GameTime: b.GameTime,
+			PlayedAt: b.PlayedAt,
+			Rank:     i + 1,
+		})
+	}
+	return out
+}
+
+// rebuildLeaderboard 缓存预热：一条 GROUP BY 把"每个用户的最高分"灌进 ZSet
+func (h *GameHandler) rebuildLeaderboard(r *http.Request) {
+	var rows []struct {
+		UserID uint
+		Max    int
+	}
+	if err := h.DB.WithContext(r.Context()).Model(&model.FlappyBirdScore{}).
+		Select("user_id, MAX(score) AS max").
+		Group("user_id").
+		Scan(&rows).Error; err != nil {
+		log.Printf("⚠️  排行榜重建查询失败: %v", err)
+		return
+	}
+	entries := make([]cache.LeaderboardEntry, 0, len(rows))
+	for _, row := range rows {
+		entries = append(entries, cache.LeaderboardEntry{UserID: row.UserID, Score: row.Max})
+	}
+	if err := cache.RebuildLeaderboard(entries); err != nil {
+		log.Printf("⚠️  排行榜重建写入失败: %v", err)
+	}
+}
+
+// loadGlobalTop10FromDB Redis 不可用时的兜底：原来的 LEFT JOIN 排除法
+func (h *GameHandler) loadGlobalTop10FromDB(r *http.Request) []model.ScoreItem {
+	var top10 []model.ScoreItem
+	err := h.DB.WithContext(r.Context()).Raw(`
 		SELECT 
 			u.username,
 			fbs.score,
@@ -104,22 +182,36 @@ func GetLeaderboardHandler(h *GameHandler, w http.ResponseWriter, r *http.Reques
 		WHERE fbs2.id IS NULL
 		ORDER BY fbs.score DESC, fbs.played_at ASC
 		LIMIT 10
-	`).Scan(&globalTop10).Error
+	`).Scan(&top10).Error
 
 	if err != nil {
-		globalTop10 = []model.ScoreItem{}
+		return []model.ScoreItem{}
+	}
+	for i := range top10 {
+		top10[i].Rank = i + 1
+	}
+	return top10
+}
+
+// GetLeaderboardHandler 获取排行榜HTTP处理器（公开接口，无需登录）
+func GetLeaderboardHandler(h *GameHandler, w http.ResponseWriter, r *http.Request) {
+	// 从JWT上下文中获取用户ID（可能未登录）
+	userID := r.Context().Value(middleware.UserIDKey)
+	uid := uint(0)
+	isLoggedIn := false
+	if userID != nil {
+		uid = userID.(uint)
+		isLoggedIn = true
 	}
 
-	// 手动设置排名
-	for i := range globalTop10 {
-		globalTop10[i].Rank = i + 1
-	}
+	// 1. 获取全服Top10 - 每个用户只显示最好成绩（Redis ZSet 优先，MySQL 兜底）
+	globalTop10 := h.loadGlobalTop10(r)
 
 	// 2. 获取个人Top5（仅登录用户）
 	var myTop5 []model.ScoreItem
 	if isLoggedIn {
 		// 先获取用户所有记录，按分数降序
-		err = h.DB.Raw(`
+		err := h.DB.WithContext(r.Context()).Raw(`
 			SELECT 
 				u.username,
 				fbs.score,
@@ -146,7 +238,7 @@ func GetLeaderboardHandler(h *GameHandler, w http.ResponseWriter, r *http.Reques
 	// 3. 获取个人最高分（仅登录用户）
 	var myBestScore int
 	if isLoggedIn {
-		h.DB.Model(&model.FlappyBirdScore{}).
+		h.DB.WithContext(r.Context()).Model(&model.FlappyBirdScore{}).
 			Where("user_id = ?", uid).
 			Select("COALESCE(MAX(score), 0)").
 			Scan(&myBestScore)
@@ -154,7 +246,7 @@ func GetLeaderboardHandler(h *GameHandler, w http.ResponseWriter, r *http.Reques
 
 	// 4. 获取总游戏次数
 	var totalPlays int64
-	h.DB.Model(&model.FlappyBirdScore{}).Count(&totalPlays)
+	h.DB.WithContext(r.Context()).Model(&model.FlappyBirdScore{}).Count(&totalPlays)
 
 	sendJSON(w, http.StatusOK, model.SuccessResponse(model.LeaderboardResponse{
 		GlobalTop10: globalTop10,
@@ -177,7 +269,7 @@ func GetMyScoresHandler(h *GameHandler, w http.ResponseWriter, r *http.Request) 
 
 	// 获取个人所有得分（按得分降序，最多50条）
 	var scores []model.ScoreItem
-	err := h.DB.Raw(`
+	err := h.DB.WithContext(r.Context()).Raw(`
 		SELECT 
 			u.username,
 			fbs.score,
@@ -205,16 +297,16 @@ func GetMyScoresHandler(h *GameHandler, w http.ResponseWriter, r *http.Request) 
 	var totalGames int64
 	var totalTime int
 
-	h.DB.Model(&model.FlappyBirdScore{}).
+	h.DB.WithContext(r.Context()).Model(&model.FlappyBirdScore{}).
 		Where("user_id = ?", uid).
 		Select("COALESCE(MAX(score), 0)").
 		Scan(&bestScore)
 
-	h.DB.Model(&model.FlappyBirdScore{}).
+	h.DB.WithContext(r.Context()).Model(&model.FlappyBirdScore{}).
 		Where("user_id = ?", uid).
 		Count(&totalGames)
 
-	h.DB.Model(&model.FlappyBirdScore{}).
+	h.DB.WithContext(r.Context()).Model(&model.FlappyBirdScore{}).
 		Where("user_id = ?", uid).
 		Select("COALESCE(SUM(game_time), 0)").
 		Scan(&totalTime)

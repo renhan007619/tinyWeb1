@@ -41,7 +41,7 @@ import (
 //   - 如果用户从未设置过主题，返回默认值 "light"
 //   - 数据库查询失败时返回错误信息
 func GetTheme(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	var theme string
 	// 查询该用户的主题设置
@@ -98,7 +98,7 @@ func UpdateTheme(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	// 使用 UPSERT 语义：有则更新，无则插入
 	_, err := database.Exec(`

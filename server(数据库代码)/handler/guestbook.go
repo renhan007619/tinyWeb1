@@ -58,7 +58,7 @@ import (
 //   - 最新发布的留言在第一页最前面（ORDER BY id DESC）
 //   - total_pages 通过 math.Ceil(total / size) 计算
 func GetGuestbookMessages(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	// 解析分页参数，带默认值
 	page := parseIntQueryParam(r, "page", 1)
@@ -160,7 +160,7 @@ func CreateGuestbookMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	// 创建新留言
 	msg := model.Guestbook{

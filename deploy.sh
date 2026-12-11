@@ -16,6 +16,22 @@ echo "  🚀 TinyWeb1 快速部署"
 echo "========================================"
 echo "分支: $BRANCH"
 
+# 0. 加载私密配置（密钥不进 git）
+# JWT_SECRET / REDIS_PASSWORD 这类敏感值放在服务器的 ~/.tinyweb1.env，
+# 该文件不进版本库。set -a 让 source 进来的变量自动 export 给后面的 nohup 进程。
+# 【面试点】之前这里没导出 JWT_SECRET，线上一直在用代码里的开发默认密钥
+# "dev-secret-key-do-not-use-in-production"——密钥进了代码库等于公开。
+ENV_FILE="$HOME/.tinyweb1.env"
+if [ -f "$ENV_FILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    set +a
+    echo "✅ 已加载私密配置: $ENV_FILE"
+else
+    echo "⚠️  未找到 $ENV_FILE，JWT_SECRET 将使用开发默认值（生产环境必须配置！）"
+fi
+
 # 1. Git操作
 cd "$PROJECT_DIR"
 git fetch origin
@@ -35,6 +51,10 @@ export DB_PORT=3306
 export DB_USER=root
 export DB_PASS=
 export DB_NAME=tinyweb1
+# Redis：服务器本地实例。要关闭 Redis 功能就设 REDIS_ADDR=""
+export REDIS_ADDR="${REDIS_ADDR:-localhost:6379}"
+# 单个 API 请求最长 5 秒；超时后 DB 查询通过 context 自动取消
+export REQUEST_TIMEOUT="${REQUEST_TIMEOUT:-5s}"
 nohup bash -c "./server.exe" > server.log 2>&1 &
 
 # 5. 健康检查

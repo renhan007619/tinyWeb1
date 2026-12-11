@@ -38,6 +38,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net/http"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -140,7 +141,11 @@ func connectDB(dsn, host, port, name, label string) *gorm.DB {
 
 	// 设置 GORM 日志级别
 	// development 模式下显示所有 SQL 日志，production 模式下只显示错误
-	gormConfig := &gorm.Config{}
+	//
+	// TranslateError: true 让 GORM 把驱动层的错误翻译成语义错误，
+	// 例如 MySQL 的 1062 Duplicate entry → gorm.ErrDuplicatedKey，
+	// handler 就能用 errors.Is 精确判断"是不是重复键"，而不是去解析错误字符串
+	gormConfig := &gorm.Config{TranslateError: true}
 	if config.IsDevelopment() {
 		// 开发模式：显示详细 SQL 日志，方便调试
 		gormConfig.Logger = logger.Default.LogMode(logger.Info)
@@ -185,8 +190,26 @@ func connectDB(dsn, host, port, name, label string) *gorm.DB {
 // GetDB 获取主数据库 GORM 实例
 // 供各个 handler 使用来执行数据库操作
 // 注意：必须在 Initialize() 之后调用
+//
+// 只给「没有请求上下文」的代码用：main.go 启动阶段的测试写入、
+// 定时清理任务（ClearExpiredFragments）、后台 goroutine（vision.go 的 OCR 识别）。
+// 请求处理函数里一律用 FromRequest(r)。
 func GetDB() *gorm.DB {
 	return mainDB
+}
+
+// FromRequest 返回绑定了请求上下文的 GORM 实例
+// 【context 链路·面试重点】所有 handler 内的数据库操作都应该用它而不是 GetDB()。
+//
+// 原理：r.Context() 在三种情况下会被取消——客户端断开、超时中间件到期、服务关闭。
+// WithContext 把这个 ctx 传给 GORM，GORM 再传给 database/sql，sql 再传给 go-sql-driver。
+// ctx 取消时驱动会向 MySQL 发 KILL QUERY（或直接关闭连接），正在执行的查询立刻返回
+// context.DeadlineExceeded / context.Canceled，不会继续占着连接池里的一个连接等结果。
+//
+// 不用它会怎样：一条慢查询会一直占着连接；连接池 MaxOpenConns=10，10 条慢查询就把池占满，
+// 第 11 个请求无限阻塞——这也是为什么"超时中间件"必须配合 WithContext 才有意义。
+func FromRequest(r *http.Request) *gorm.DB {
+	return mainDB.WithContext(r.Context())
 }
 
 // GetTestDB 获取测试数据库 GORM 实例

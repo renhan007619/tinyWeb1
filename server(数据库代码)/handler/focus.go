@@ -35,7 +35,12 @@ import (
 	"tinyweb1/model"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+// errNoFragments 表示事务内加锁查询后确认「今天没有可提现的碎片」
+// 用包级变量而不是每次 errors.New，方便调用方用 errors.Is 精确判断
+var errNoFragments = errors.New("no fragments to cash out")
 
 // getUserID 从 JWT 认证中间件注入的 context 中提取当前登录用户 ID
 // 如果取不到（理论上不会，因为路由已加 AuthMiddleware），返回 0 并报错
@@ -112,7 +117,7 @@ func CreateFocusSession(w http.ResponseWriter, r *http.Request) {
 		TagColor:  req.TagColor,
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	if err := database.Create(&session).Error; err != nil {
 		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "创建专注记录失败"))
 		return
@@ -128,7 +133,7 @@ func CreateFocusSession(w http.ResponseWriter, r *http.Request) {
 // GetTodayFocus 获取今日的专注时间统计
 // 返回今日总时长、专注次数、按标签分组的统计
 func GetTodayFocus(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	today := time.Now().Format("2006-01-02")
 
 	// 查询今日所有专注记录
@@ -187,7 +192,7 @@ func GetTodayFocus(w http.ResponseWriter, r *http.Request) {
 //
 // 注意：如果提供了start和end，则days参数被忽略
 func GetFocusSummary(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	// 解析日期范围参数
 	startDate := r.URL.Query().Get("start")
@@ -229,6 +234,9 @@ func GetFocusSummary(w http.ResponseWriter, r *http.Request) {
 	var rows *sql.Rows
 	var err error
 
+	// 不带 start/end 时用"最近 N 天"；提前取出，让每日统计和下面"每日主导标签"用同一个口径
+	days := parseIntQueryParam(r, "days", 30)
+
 	if useDateRange {
 		// 使用指定日期范围查询
 		rows, err = database.Model(&model.StudySession{}).
@@ -239,7 +247,6 @@ func GetFocusSummary(w http.ResponseWriter, r *http.Request) {
 			Rows()
 	} else {
 		// 使用days参数查询最近N天
-		days := parseIntQueryParam(r, "days", 30)
 		rows, err = database.Model(&model.StudySession{}).
 			Select("date, SUM(duration) as total_seconds, COUNT(*) as session_count").
 			Where("user_id = ? AND date >= DATE_SUB(CURDATE(), INTERVAL ? DAY)", getUserID(r), days).
@@ -266,6 +273,55 @@ func GetFocusSummary(w http.ResponseWriter, r *http.Request) {
 		item.SessionCount = count
 		dailyStats = append(dailyStats, item)
 	}
+	// 先关结果集再发下一条查询（defer 兜底，这里提前关是为了不占着连接）
+	rows.Close()
+
+	// ---- 每日主导标签（当天专注时长最多的那个标签）----
+	// 柱状图柱顶原本标的是"每日任务完成度评价"（低/中低/中/中高/高），
+	// 用户觉得用两个字概括一整天不舒服，改成标当天时长最多的标签。
+	// 做法：一条按 (日期, 标签) 分组的聚合查询 + 内存里挑每天的最大值，
+	// 不用窗口函数，免得依赖 MySQL 8.0。
+	type dailyTagRow struct {
+		Date     string
+		Tag      string
+		TagColor string
+		Seconds  int64
+	}
+	// 统计口径必须和上面的每日统计完全一致，否则会出现"柱子有高度但没标标签"
+	tagQuery := database.Model(&model.StudySession{}).
+		Select("date, tag, SUM(duration) AS seconds, MAX(tag_color) AS tag_color").
+		Where("user_id = ?", getUserID(r))
+	if useDateRange {
+		tagQuery = tagQuery.Where("date >= ? AND date <= ?", startDate, endDate)
+	} else {
+		tagQuery = tagQuery.Where("date >= DATE_SUB(CURDATE(), INTERVAL ? DAY)", days)
+	}
+	topTagByDate := make(map[string]dailyTagRow)
+	// ORDER BY 里的 seconds 是上面的聚合别名：同一天内按秒数从多到少，
+	// 所以每个日期第一次扫到的行就是当天时长最多的标签
+	tagCursor, tagErr := tagQuery.Group("date, tag").Order("date ASC, seconds DESC").Rows()
+	if tagErr != nil {
+		// 主导标签只是柱顶装饰，查失败不影响主统计：记日志后照常返回每日时长
+		log.Printf("[GetFocusSummary] 查询每日主导标签失败: %v", tagErr)
+	} else {
+		for tagCursor.Next() {
+			var tr dailyTagRow
+			if err := tagCursor.Scan(&tr.Date, &tr.Tag, &tr.Seconds, &tr.TagColor); err != nil {
+				continue
+			}
+			key := normalizeDate(tr.Date)
+			if _, ok := topTagByDate[key]; !ok {
+				topTagByDate[key] = tr
+			}
+		}
+		tagCursor.Close()
+	}
+	for i := range dailyStats {
+		if tr, ok := topTagByDate[normalizeDate(dailyStats[i].Date)]; ok {
+			dailyStats[i].TopTag = tr.Tag
+			dailyStats[i].TopTagColor = tr.TagColor
+		}
+	}
 
 	response := model.FocusSummaryResponse{
 		TotalSeconds:   totalSeconds,
@@ -290,7 +346,7 @@ func GetFocusHistory(w http.ResponseWriter, r *http.Request) {
 		date = time.Now().Format("2006-01-02")
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	var sessions []model.StudySession
 	if err := database.Where("user_id = ? AND date = ?", getUserID(r), date).
 		Order("started_at ASC").Find(&sessions).Error; err != nil {
@@ -354,7 +410,7 @@ func CreateTag(w http.ResponseWriter, r *http.Request) {
 		Color:  req.Color,
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	if err := database.Create(&tag).Error; err != nil {
 		// 检查是否是唯一约束冲突（同名标签已存在）
 		if strings.Contains(err.Error(), "Duplicate") || strings.Contains(err.Error(), "unique") {
@@ -374,7 +430,7 @@ func CreateTag(w http.ResponseWriter, r *http.Request) {
 
 // GetTags 获取当前用户的所有自定义标签
 func GetTags(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	var tags []model.StudyTag
 	if err := database.Where("user_id = ?", getUserID(r)).Order("created_at ASC").Find(&tags).Error; err != nil {
 		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "查询标签失败"))
@@ -413,7 +469,7 @@ func DeleteTag(w http.ResponseWriter, r *http.Request) {
 
 	tagID := parts[0]
 	userID := getUserID(r)
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	// 查询标签是否存在且属于当前用户
 	var tag model.StudyTag
@@ -446,7 +502,7 @@ func DeleteTag(w http.ResponseWriter, r *http.Request) {
 // GetAverageFocus 获取用户的平均每日专注时间（分钟）
 // 用于前端绘制平均线参考
 func GetAverageFocus(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	userID := getUserID(r)
 
 	// 查询用户所有专注记录的总秒数和总天数
@@ -503,7 +559,7 @@ func GetAverageFocus(w http.ResponseWriter, r *http.Request) {
 // GetEarliestFocusDate 获取当前用户最早的一条专注记录日期
 // 用于前端确定可以查看的历史时间范围上限
 func GetEarliestFocusDate(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	userID := getUserID(r)
 
 	// 查询最早的专注记录日期
@@ -570,7 +626,7 @@ func SaveFragment(w http.ResponseWriter, r *http.Request) {
 		TagColor: req.TagColor,
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	if err := database.Create(&fragment).Error; err != nil {
 		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "保存碎片失败"))
 		return
@@ -582,7 +638,7 @@ func SaveFragment(w http.ResponseWriter, r *http.Request) {
 // GetFragments 获取当日所有碎片
 // GET /api/focus/fragments
 func GetFragments(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	userID := getUserID(r)
 	today := time.Now().Format("2006-01-02")
 
@@ -625,66 +681,73 @@ func GetFragments(w http.ResponseWriter, r *http.Request) {
 // 将碎片按原额提现成专注记录：每条碎片生成一条专注记录（保留各自标签），
 // 存多少提多少，无折扣、无数量惩罚
 func CashoutFragments(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
 	userID := getUserID(r)
 	today := time.Now().Format("2006-01-02")
 
-	// 查询当日所有碎片
+	// 【并发安全·面试重点】查碎片必须在事务内加锁，不能在事务外先查。
+	//
+	// 旧写法：事务外查碎片 → 开事务 → 插专注记录 → DELETE 碎片 → 提交
+	// 问题：两个请求同时点"兑现"，都查到同一批碎片，都插一遍专注记录；
+	//       第二个请求的 DELETE 删 0 行但不报错，事务照常提交 → 专注时间双倍计算。
+	// 事务只保证"要么全做要么全不做"，不保证"两个事务不撞车"。
+	//
+	// 新写法：FOR UPDATE 把"查"也锁进事务。第二个请求会在 SELECT 处阻塞，
+	// 等第一个事务提交后重新读，此时碎片已被软删除，查出 0 行，正常返回"没有可提现的碎片"。
 	var fragments []model.FocusFragment
-	if err := database.Where("user_id = ? AND date = ?", userID, today).
-		Find(&fragments).Error; err != nil {
-		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "查询碎片失败"))
-		return
-	}
+	var totalSeconds int64
+	err := db.FromRequest(r).Transaction(func(tx *gorm.DB) error {
+		// SELECT ... FOR UPDATE（当前读）：锁住该用户今天的碎片行
+		// 行锁加在 idx_user_date 索引上；如果 WHERE 条件没有索引，InnoDB 会锁全表
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ? AND date = ?", userID, today).
+			Find(&fragments).Error; err != nil {
+			return err
+		}
+		if len(fragments) == 0 {
+			return errNoFragments
+		}
 
-	if len(fragments) == 0 {
+		// 原额提现：每条碎片生成一条专注记录，保留碎片的标签与颜色，
+		// StartedAt 沿用碎片存入时间（体现真实专注发生时刻）
+		sessions := make([]model.StudySession, 0, len(fragments))
+		ids := make([]uint, 0, len(fragments))
+		for _, f := range fragments {
+			totalSeconds += int64(f.Duration)
+			ids = append(ids, f.ID)
+			sessions = append(sessions, model.StudySession{
+				UserID:    userID,
+				Duration:  f.Duration,
+				Date:      today,
+				StartedAt: f.CreatedAt,
+				Tag:       f.Tag,
+				TagColor:  f.TagColor,
+			})
+		}
+
+		// 一条 INSERT 批量插入
+		if err := tx.Create(&sessions).Error; err != nil {
+			return err
+		}
+		// 按主键删「刚锁住的那几行」，不再按 user_id+date 条件删——
+		// 条件删在并发下可能删到别的事务刚存进来的新碎片
+		return tx.Delete(&model.FocusFragment{}, ids).Error
+	})
+	// Transaction 回调：返回 nil 自动 Commit，返回 error / panic 自动 Rollback，
+	// 比手动 Begin/Rollback 少一个"漏写 Rollback 泄漏连接"的坑
+
+	switch {
+	case errors.Is(err, errNoFragments):
 		sendJSON(w, http.StatusBadRequest, model.ErrorResponse(400, "没有可提现的碎片"))
 		return
-	}
-
-	// 原额提现：每条碎片生成一条专注记录，保留碎片的标签与颜色，
-	// StartedAt 沿用碎片存入时间（体现真实专注发生时刻）
-	var totalSeconds int64
-	sessions := make([]model.StudySession, 0, len(fragments))
-	for _, f := range fragments {
-		totalSeconds += int64(f.Duration)
-		sessions = append(sessions, model.StudySession{
-			UserID:    userID,
-			Duration:  f.Duration,
-			Date:      today,
-			StartedAt: f.CreatedAt,
-			Tag:       f.Tag,
-			TagColor:  f.TagColor,
-		})
-	}
-
-	// 使用事务确保原子性
-	tx := database.Begin()
-
-	// 批量创建专注记录
-	if err := tx.Create(&sessions).Error; err != nil {
-		tx.Rollback()
-		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "创建专注记录失败"))
+	case err != nil:
+		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "兑现碎片失败"))
 		return
 	}
 
-	// 删除已提现的碎片
-	if err := tx.Where("user_id = ? AND date = ?", userID, today).
-		Delete(&model.FocusFragment{}).Error; err != nil {
-		tx.Rollback()
-		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "清空碎片失败"))
-		return
-	}
-
-	// 提交事务
-	if err := tx.Commit().Error; err != nil {
-		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "事务提交失败"))
-		return
-	}
-
+	// 每条碎片生成一条专注记录，所以 SessionCount == 碎片数
 	response := model.CashoutFragmentsResponse{
 		TotalMinutes: totalSeconds / 60,
-		SessionCount: len(sessions),
+		SessionCount: len(fragments),
 		ClearedCount: len(fragments),
 	}
 
@@ -694,6 +757,7 @@ func CashoutFragments(w http.ResponseWriter, r *http.Request) {
 // ClearExpiredFragments 清理过期的碎片（可被定时任务调用）
 // 删除非今日的碎片记录
 func ClearExpiredFragments() {
+	// 定时任务没有请求上下文，这里用 GetDB()；handler 内一律用 db.FromRequest(r)
 	database := db.GetDB()
 	today := time.Now().Format("2006-01-02")
 
@@ -724,7 +788,7 @@ func DeleteFragment(w http.ResponseWriter, r *http.Request) {
 	userID := getUserID(r)
 	today := time.Now().Format("2006-01-02")
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	// 查询碎片是否存在且属于当前用户且是今日碎片
 	var fragment model.FocusFragment

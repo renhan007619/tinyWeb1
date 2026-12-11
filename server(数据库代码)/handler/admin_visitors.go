@@ -59,7 +59,7 @@ func GetAllVisitors(w http.ResponseWriter, r *http.Request) {
 	}
 	// ===== 权限检查结束 =====
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	var visitors []model.VisitStats
 	result := database.Order("visit_count DESC").Find(&visitors)

@@ -98,7 +98,7 @@ func RecordVisit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	now := time.Now()
 	isFirstVisit := false
 
@@ -184,7 +184,7 @@ func RecordVisit(w http.ResponseWriter, r *http.Request) {
 //   - unique_visitors: 不同 visitor_ip 的数量（独立访客数）
 //   - last_visit_at: 最近一次访问的时间戳
 func GetVisitStats(w http.ResponseWriter, r *http.Request) {
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	var stats model.VisitStatsResponse
 

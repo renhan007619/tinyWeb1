@@ -28,6 +28,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -35,11 +36,15 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"tinyweb1/db"
 	"tinyweb1/middleware"
 	"tinyweb1/model"
 )
+
+// errNoDoneTasks 表示事务内加锁查询后确认「没有已完成的任务需要归档」
+var errNoDoneTasks = errors.New("no done tasks to archive")
 
 // getTodoUserID 从请求 context 中提取当前登录用户的 ID
 // 需要配合 AuthMiddleware 使用，未登录时返回 0, false
@@ -77,7 +82,7 @@ func GetTodos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	var todos []model.Todo
 	if err := database.Where("user_id = ? AND category = ?", userID, category).
 		Order("sort_order ASC, id ASC").Find(&todos).Error; err != nil {
@@ -125,7 +130,7 @@ func CreateTodo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	todo := model.Todo{
 		UserID:    userID,
 		Category:  req.Category,
@@ -170,7 +175,7 @@ func UpdateTodo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	// 先查询记录是否存在（且属于当前用户）
 	var todo model.Todo
@@ -235,7 +240,7 @@ func DeleteTodo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	result := database.Where("id = ? AND user_id = ?", id, userID).Delete(&model.Todo{})
 	if result.Error != nil {
 		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "删除失败"))
@@ -263,65 +268,59 @@ func ArchiveTodos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
 	today := time.Now().Format("2006-01-02")
 
-	// 查询当前用户所有已完成的任务（只归档已完成的）
+	// 【并发安全·面试重点】与碎片兑现同一类问题：旧写法在事务外查"已完成任务"，
+	// 再开事务插历史 + 删任务。两个归档请求并发时都查到同一批任务、都插一遍历史表，
+	// 历史记录重复。现在把"查"也锁进事务（FOR UPDATE），第二个请求阻塞到第一个提交，
+	// 再查到 0 条，直接返回"没有需要归档的任务"。
 	var tasks []model.Todo
-	if err := database.Where("user_id = ? AND done = ?", userID, true).Order("sort_order ASC").Find(&tasks).Error; err != nil {
-		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "查询待归档任务失败"))
-		return
-	}
-
-	// 查询未完成的任务数量
 	var keptCount int64
-	if err := database.Model(&model.Todo{}).Where("user_id = ? AND done = ?", userID, false).Count(&keptCount).Error; err != nil {
-		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "统计未完成任务失败"))
-		return
-	}
+	err := db.FromRequest(r).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ? AND done = ?", userID, true).
+			Order("sort_order ASC").Find(&tasks).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Todo{}).
+			Where("user_id = ? AND done = ?", userID, false).Count(&keptCount).Error; err != nil {
+			return err
+		}
+		if len(tasks) == 0 {
+			return errNoDoneTasks
+		}
 
-	// 如果没有已完成的任务需要归档，直接返回
-	if len(tasks) == 0 {
+		// 批量组装历史记录 + 待删主键，一条 INSERT 和一条 DELETE 替代循环里 N 次 INSERT
+		histories := make([]model.TodoHistory, 0, len(tasks))
+		ids := make([]int, 0, len(tasks))
+		for _, t := range tasks {
+			ids = append(ids, t.ID)
+			histories = append(histories, model.TodoHistory{
+				UserID:      t.UserID,
+				ArchiveDate: today,
+				Category:    t.Category,
+				Text:        t.Text,
+				Done:        t.Done,
+			})
+		}
+		if err := tx.Create(&histories).Error; err != nil {
+			return err
+		}
+		// 按主键删「刚锁住的那几行」
+		return tx.Delete(&model.Todo{}, ids).Error
+	})
+
+	switch {
+	case errors.Is(err, errNoDoneTasks):
+		// 事务已回滚，keptCount 在回滚前已赋值，可以正常返回
 		sendJSON(w, http.StatusOK, model.SuccessResponse(map[string]interface{}{
 			"archived_count": 0,
 			"kept_count":     keptCount,
 			"message":        "没有已完成的任务需要归档",
 		}))
 		return
-	}
-
-	// 开启事务
-	tx := database.Begin()
-	if tx.Error != nil {
-		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "开启事务失败"))
-		return
-	}
-
-	// 批量插入到历史表（只插已完成的）
-	for _, t := range tasks {
-		history := model.TodoHistory{
-			UserID:      t.UserID,
-			ArchiveDate: today,
-			Category:    t.Category,
-			Text:        t.Text,
-			Done:        t.Done,
-		}
-		if err := tx.Create(&history).Error; err != nil {
-			tx.Rollback()
-			sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "归档写入失败"))
-			return
-		}
-	}
-
-	// 删除已归档的任务（只删已完成的）
-	if err := tx.Where("user_id = ? AND done = ?", userID, true).Delete(&model.Todo{}).Error; err != nil {
-		tx.Rollback()
-		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "清理已归档任务失败"))
-		return
-	}
-
-	if err := tx.Commit().Error; err != nil {
-		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "提交归档事务失败"))
+	case err != nil:
+		sendJSON(w, http.StatusInternalServerError, model.ErrorResponse(500, "归档失败"))
 		return
 	}
 
@@ -351,7 +350,7 @@ func GetTodoHistoryByDate(w http.ResponseWriter, r *http.Request) {
 		date = time.Now().Format("2006-01-02")
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 	var histories []model.TodoHistory
 	if err := database.Where("user_id = ? AND archive_date = ?", userID, date).
 		Order("category ASC").Find(&histories).Error; err != nil {
@@ -385,7 +384,7 @@ func GetTodoHistoryDates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	database := db.GetDB()
+	database := db.FromRequest(r)
 
 	var dates []string
 	rows, err := database.Model(&model.TodoHistory{}).

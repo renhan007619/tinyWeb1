@@ -43,6 +43,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"tinyweb1/cache"
 	"tinyweb1/config"
 	"tinyweb1/db"
 	"tinyweb1/handler"
@@ -112,6 +113,12 @@ func main() {
 	// 步骤 3: 初始化测试数据库（tinyweb1_test）
 	// ============================================================
 	db.InitializeTestDB()
+
+	// ============================================================
+	// 步骤 3.5: 初始化 Redis（可选依赖）
+	// ============================================================
+	// 连不上只打日志、不中断启动；refresh token 白名单 / 排行榜缓存 / 限流会自动降级
+	cache.Init()
 
 	// ============================================================
 	// 步骤 4: 测试数据库功能 - 验证 visit_stats 表的 CRUD 操作
@@ -292,6 +299,15 @@ func startServer() {
 		}
 	})
 
+	// ---- 登出：把 refresh token 从 Redis 白名单删除 ----
+	mux.HandleFunc("/api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			handler.Logout(w, r)
+		} else {
+			sendMethodNotAllowed(w)
+		}
+	})
+
 	// GET /api/auth/me 需要登录才能访问，使用 JWT 中间件保护
 	mux.HandleFunc("/api/auth/me", middleware.AuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -352,7 +368,8 @@ func startServer() {
 	}))
 
 	// ---- 留言板接口（无需登录认证，公开访问）----
-	mux.HandleFunc("/api/guestbook", func(w http.ResponseWriter, r *http.Request) {
+	// 公开 POST 接口是刷子最爱，套一层按 IP 的限流：每分钟最多 10 次
+	mux.HandleFunc("/api/guestbook", middleware.RateLimitMiddleware(10, time.Minute)(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			handler.GetGuestbookMessages(w, r)
@@ -361,7 +378,7 @@ func startServer() {
 		default:
 			sendMethodNotAllowed(w)
 		}
-	})
+	}))
 
 	// ---- 专注时间接口（需登录认证）----
 	mux.HandleFunc("/api/focus/session", middleware.AuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
@@ -444,7 +461,7 @@ func startServer() {
 			sendMethodNotAllowed(w)
 		}
 	}))
-	// 指定日期范围内的评级列表（柱状图柱顶标注用）
+	// 指定日期范围内的评级列表（柱状图 tooltip 显示用）
 	mux.HandleFunc("/api/focus/reviews", middleware.AuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			handler.GetReviewsRange(w, r)
@@ -665,6 +682,8 @@ func startServer() {
 	fmt.Println("     POST /api/auth/register  用户注册")
 	fmt.Println("     POST /api/auth/login     用户登录 (Day2)")
 	fmt.Println("     GET  /api/auth/me        当前用户 (Day2, 需要token)")
+	fmt.Println("     POST /api/auth/refresh 刷新Token")
+	fmt.Println("     POST /api/auth/logout  登出（撤销refresh token）")
 	fmt.Println("     ---- 备忘录 ----")
 	fmt.Println("     GET  /api/todos          获取任务列表")
 	fmt.Println("     POST /api/todos          新增任务")
@@ -685,8 +704,16 @@ func startServer() {
 	fmt.Println("     POST /api/focus/tags     创建标签")
 	fmt.Println("========================================")
 
-	// 启动 HTTP 服务（带 CORS 中间件）
-	if err := http.ListenAndServe(addr, corsMiddleware(mux)); err != nil {
+	// 启动 HTTP 服务（中间件从外到内：CORS → 请求超时 → 路由）
+	// 超时中间件必须包在 cors 里面：预检 OPTIONS 也要能正常返回，不能被 503 截断
+	if cache.Enabled() {
+		fmt.Println("     🔴 Redis: 已连接（token 白名单 / 排行榜缓存 / 限流 已启用）")
+	} else {
+		fmt.Println("     ⚪ Redis: 未连接（相关功能已降级）")
+	}
+	fmt.Printf("     ⏱️  API 请求超时: %s\n", config.GetRequestTimeout())
+	root := middleware.TimeoutMiddleware(mux, config.GetRequestTimeout())
+	if err := http.ListenAndServe(addr, corsMiddleware(root)); err != nil {
 		log.Fatal("❌ Server failed to start:", err)
 	}
 }
