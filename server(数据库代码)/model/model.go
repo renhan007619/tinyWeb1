@@ -596,9 +596,9 @@ type FocusSummaryResponse struct {
 }
 
 // DailyStatItem 单日统计项
-// TopTags 是"当天专注时长最多的前 3 个标签"，供柱状图柱顶标注和 tooltip 明细使用
-// （原先柱顶只标"当日任务完成度评价"，用户反馈两点：一是用两个字概括一整天不舒服，
-//  二是只标一个标签会让人误以为这天只学了这一样，所以改成最多标 3 个）
+// TopTags 是"当天专注时长最多的前 3 个标签"：柱状图柱顶只固定标第 1 个（时长最多的那个），
+// 悬停详情里把最多 3 个逐行列出（带各自分钟数）。
+// 原先柱顶标的是"当日任务完成度评价"，用户反馈用两个字概括一整天不舒服，故改为标标签。
 type DailyStatItem struct {
 	Date           string       `json:"date"`            // 日期 YYYY-MM-DD
 	TotalSeconds   int64        `json:"total_seconds"`   // 当日总秒数
