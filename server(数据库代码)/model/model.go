@@ -596,15 +596,15 @@ type FocusSummaryResponse struct {
 }
 
 // DailyStatItem 单日统计项
-// TopTag / TopTagColor 是"当天专注时长最多的那个标签"，供柱状图柱顶标注使用
-// （原先柱顶标的是"当日任务完成度评价"，用户反馈用两个字概括一整天不舒服，改为标主导标签）
+// TopTags 是"当天专注时长最多的前 3 个标签"，供柱状图柱顶标注和 tooltip 明细使用
+// （原先柱顶只标"当日任务完成度评价"，用户反馈两点：一是用两个字概括一整天不舒服，
+//  二是只标一个标签会让人误以为这天只学了这一样，所以改成最多标 3 个）
 type DailyStatItem struct {
-	Date           string `json:"date"`            // 日期 YYYY-MM-DD
-	TotalSeconds   int64  `json:"total_seconds"`   // 当日总秒数
-	TotalFormatted string `json:"total_formatted"` // 格式化时长
-	SessionCount   int64  `json:"session_count"`   // 当日专注次数
-	TopTag         string `json:"top_tag"`         // 当日专注时长最多的标签名（当天无记录时为空串）
-	TopTagColor    string `json:"top_tag_color"`   // 该标签的颜色（前端柱顶文字用它上色）
+	Date           string       `json:"date"`            // 日期 YYYY-MM-DD
+	TotalSeconds   int64        `json:"total_seconds"`   // 当日总秒数
+	TotalFormatted string       `json:"total_formatted"` // 格式化时长
+	SessionCount   int64        `json:"session_count"`   // 当日专注次数
+	TopTags        []TagSummary `json:"top_tags"`        // 当日时长最多的前 3 个标签（当天不足 3 个就全给，无记录时为空）
 }
 
 // FocusHistoryResponse 某日详细记录响应

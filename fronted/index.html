@@ -5172,7 +5172,7 @@
                 </div>
             </div>
             <div class="focus-chart-wrap">
-                <canvas id="focusBarChart" width="320" height="160"></canvas>
+                <canvas id="focusBarChart" width="320" height="200"></canvas>
             </div>
             <!-- 数字显示开关按钮 -->
             <div style="display:flex;justify-content:center;align-items:center;gap:8px;margin-top:6px;">
@@ -8922,8 +8922,8 @@
                         // 每根柱子的完成度评级状态：null=无记录 / ''=有记录未评 / low|medium|high
                         // （只用于 tooltip，柱顶已改成显示当天主导标签）
                         var dayLevels = [];
-                        // 每根柱子的主导标签（当天专注时长最多的标签）：{tag, color} 或 null
-                        // 柱顶那行字用它代替原来的完成度（低/中低/中/中高/高）
+                        // 每根柱子的标签明细（当天时长最多的前 3 个标签）：[{tag, color, seconds}]
+                        // 柱顶那几行字用它代替原来的完成度（低/中低/中/中高/高）
                         var dayTopTags = [];
                         
                         // 使用已计算的 weekDates 生成标签和数据（周一到周日）
@@ -8933,7 +8933,7 @@
                             dayLabels.push(shortLabel);
                             dayData.push(0); // 默认0，后面再填充实际数据
                             dayLevels.push(null);
-                            dayTopTags.push(null);
+                            dayTopTags.push([]);
                         }
 
                         // 处理返回的数据
@@ -8961,12 +8961,15 @@
                                 });
                                 if (found) {
                                     dayData[j] = Math.round(found.total_seconds / 60);
-                                    // 当天主导标签（后端按"日期+标签"聚合后取时长最多的那个）
-                                    if (found.top_tag) {
-                                        dayTopTags[j] = {
-                                            tag: found.top_tag,
-                                            color: found.top_tag_color || '#6c5ce7'
-                                        };
+                                    // 当天时长最多的前 3 个标签（后端已排序并截断，这里只管带上颜色和秒数）
+                                    if (found.top_tags && found.top_tags.length) {
+                                        dayTopTags[j] = found.top_tags.map(function(t) {
+                                            return {
+                                                tag: t.tag,
+                                                color: t.color || '#6c5ce7',
+                                                seconds: t.seconds || 0
+                                            };
+                                        });
                                     }
                                 }
                             }
@@ -9032,22 +9035,26 @@
                                                 ctx2.restore();
                                             }
 
-                                            // 柱顶第二行：当天专注时长最多的标签
-                                            //（原先这里是"完成度评价"低/中低/中/中高/高——用两个字概括一整天
-                                            // 让人觉得被简化了，改成标这天实际在学什么；完成度仍保留在 tooltip 里）
-                                            var tt = (dayTopTags && index < dayTopTags.length) ? dayTopTags[index] : null;
-                                            if (tt && tt.tag) {
+                                            // 柱顶：当天时长最多的前 3 个标签，一行一个（最长的贴柱子，依次往上）
+                                            //（原先这里是"完成度评价"低/中低/中/中高/高——两个字概括一整天让人不舒服；
+                                            // 只标一个标签又会像"这天只学了这一样"，所以最多标 3 个，完成度只留在 tooltip）
+                                            var arr = (dayTopTags && dayTopTags[index]) || [];
+                                            if (arr.length) {
                                                 ctx2.save();
-                                                ctx2.fillStyle = tt.color || textColor;
-                                                ctx2.font = '9px "Noto Sans SC", sans-serif';
+                                                ctx2.font = '8px "Noto Sans SC", sans-serif';
                                                 ctx2.textAlign = 'center';
                                                 ctx2.textBaseline = 'bottom';
-                                                // 一根柱子只有 40px 左右宽，长标签按像素宽度裁成 "Go语言…"
+                                                // 一根柱子只有 45px 左右宽，长标签按像素宽度裁成 "Go语言…"
                                                 var slotW = chart.scales.x.width / dayLabels.length;
-                                                var fitTag = self._fitBarLabel(ctx2, tt.tag, Math.max(20, slotW - 6));
+                                                var maxTagW = Math.max(18, slotW - 6);
                                                 // 上面画了分钟数字就把标签顶上去，没画数字就贴着柱顶
-                                                var tagY = (self._showNumbers && value > 0) ? (bar.y - 20) : (bar.y - 3);
-                                                if (fitTag) ctx2.fillText(fitTag, bar.x, tagY);
+                                                var tagBaseY = (self._showNumbers && value > 0) ? (bar.y - 13) : (bar.y - 3);
+                                                for (var t = 0; t < arr.length && t < 3; t++) {
+                                                    var fitTag = self._fitBarLabel(ctx2, arr[t].tag, maxTagW);
+                                                    if (!fitTag) break;
+                                                    ctx2.fillStyle = arr[t].color || textColor;
+                                                    ctx2.fillText(fitTag, bar.x, tagBaseY - t * 10);
+                                                }
                                                 ctx2.restore();
                                             }
                                         });
@@ -9094,10 +9101,13 @@
                             options: {
                                 responsive: false,
                                 indexAxis: 'x',
+                                // 柱顶要叠最多 3 行标签（每行 10px）+ 1 行分钟数字，
+                                // 用 padding.top 从上方抠出这 42px 空白，柱子本身的高度不受影响
+                                layout: { padding: { top: 42 } },
                                 scales: {
                                     y: {
                                         beginAtZero: true,
-                                        grace: '30%', // 顶部留出柱顶数字+主导标签两行标注的空间
+                                        grace: '12%', // 柱顶略留边，标注空间由上面的 padding 保证
                                         grid: { color: gridColor },
                                         ticks: { color: textColor, font: { size: 10 } }
                                     },
@@ -9109,19 +9119,30 @@
                                 plugins: {
                                     legend: { display: false },
                                     tooltip: {
+                                        // 悬停详情：日期（12月7日）/ 当天总分钟 / 各标签各自多少分钟 / 完成度
+                                        // 柱顶只放得下最多 3 个标签名，具体时长都在这里看
                                         callbacks: {
+                                            title: function(items) {
+                                                if (!items || !items.length) return '';
+                                                var lb = items[0].label || ''; // 横轴标签形如 "12/7"
+                                                var parts = lb.split('/');
+                                                if (parts.length === 2) return parts[0] + '月' + parts[1] + '日';
+                                                return lb;
+                                            },
                                             label: function(ctx) {
                                                 var mins = ctx.parsed.y;
-                                                var tt = (dayTopTags && ctx.dataIndex < dayTopTags.length)
-                                                    ? dayTopTags[ctx.dataIndex] : null;
-                                                var extra = '';
-                                                if (tt && tt.tag) extra += ' · 主要标签：' + tt.tag;
-                                                // 完成度不再画在柱顶，但完整信息仍留在 tooltip 里
+                                                var arr = (dayTopTags && dayTopTags[ctx.dataIndex]) || [];
+                                                // 第一行是这天总时长，后面每个标签一行：八股  200分钟
+                                                var lines = [mins + '分钟'];
+                                                arr.forEach(function(t) {
+                                                    lines.push(t.tag + '  ' + Math.round((t.seconds || 0) / 60) + '分钟');
+                                                });
+                                                // 完成度不再画在柱顶上，完整信息留在这里
                                                 var lv = (self._currentDayLevels && ctx.dataIndex < self._currentDayLevels.length)
                                                     ? self._currentDayLevels[ctx.dataIndex] : null;
-                                                if (lv === '') extra += ' · 完成度：未评';
-                                                else if (lv && self._levelCN[lv]) extra += ' · 完成度：' + self._levelCN[lv];
-                                                return mins + '分钟' + extra;
+                                                if (lv === '') lines.push('完成度：未评');
+                                                else if (lv && self._levelCN[lv]) lines.push('完成度：' + self._levelCN[lv]);
+                                                return lines;
                                             }
                                         }
                                     }

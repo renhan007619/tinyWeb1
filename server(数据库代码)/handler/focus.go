@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -41,6 +42,10 @@ import (
 // errNoFragments 表示事务内加锁查询后确认「今天没有可提现的碎片」
 // 用包级变量而不是每次 errors.New，方便调用方用 errors.Is 精确判断
 var errNoFragments = errors.New("no fragments to cash out")
+
+// maxDailyTopTags 每日统计里最多返回几个标签（柱顶标注 + tooltip 明细都用它）
+// 用户要求最多 3 个：不足 3 个就全给，超过就取时长最多的 3 个
+const maxDailyTopTags = 3
 
 // getUserID 从 JWT 认证中间件注入的 context 中提取当前登录用户 ID
 // 如果取不到（理论上不会，因为路由已加 AuthMiddleware），返回 0 并报错
@@ -276,10 +281,11 @@ func GetFocusSummary(w http.ResponseWriter, r *http.Request) {
 	// 先关结果集再发下一条查询（defer 兜底，这里提前关是为了不占着连接）
 	rows.Close()
 
-	// ---- 每日主导标签（当天专注时长最多的那个标签）----
+	// ---- 每日标签明细（当天时长最多的前 3 个）----
 	// 柱状图柱顶原本标的是"每日任务完成度评价"（低/中低/中/中高/高），
-	// 用户觉得用两个字概括一整天不舒服，改成标当天时长最多的标签。
-	// 做法：一条按 (日期, 标签) 分组的聚合查询 + 内存里挑每天的最大值，
+	// 用户反馈：用两个字概括整天不舒服；而且只标一个标签会像"这天只学了这一样"。
+	// 所以改成每天给出时长最多的前 3 个标签（不足 3 个有多少给多少）。
+	// 做法：一条按 (日期, 标签) 分组的聚合查询，再在内存里按天排序截断，
 	// 不用窗口函数，免得依赖 MySQL 8.0。
 	type dailyTagRow struct {
 		Date     string
@@ -296,13 +302,12 @@ func GetFocusSummary(w http.ResponseWriter, r *http.Request) {
 	} else {
 		tagQuery = tagQuery.Where("date >= DATE_SUB(CURDATE(), INTERVAL ? DAY)", days)
 	}
-	topTagByDate := make(map[string]dailyTagRow)
-	// ORDER BY 里的 seconds 是上面的聚合别名：同一天内按秒数从多到少，
-	// 所以每个日期第一次扫到的行就是当天时长最多的标签
+	tagsByDate := make(map[string][]model.TagSummary)
+	// ORDER BY 里的 seconds 是上面的聚合别名：同一天内按秒数从多到少
 	tagCursor, tagErr := tagQuery.Group("date, tag").Order("date ASC, seconds DESC").Rows()
 	if tagErr != nil {
-		// 主导标签只是柱顶装饰，查失败不影响主统计：记日志后照常返回每日时长
-		log.Printf("[GetFocusSummary] 查询每日主导标签失败: %v", tagErr)
+		// 标签明细只是柱顶装饰，查失败不影响主统计：记日志后照常返回每日时长
+		log.Printf("[GetFocusSummary] 查询每日标签明细失败: %v", tagErr)
 	} else {
 		for tagCursor.Next() {
 			var tr dailyTagRow
@@ -310,17 +315,24 @@ func GetFocusSummary(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			key := normalizeDate(tr.Date)
-			if _, ok := topTagByDate[key]; !ok {
-				topTagByDate[key] = tr
-			}
+			tagsByDate[key] = append(tagsByDate[key], model.TagSummary{
+				Tag:     tr.Tag,
+				Seconds: tr.Seconds,
+				Color:   tr.TagColor,
+			})
 		}
 		tagCursor.Close()
 	}
-	for i := range dailyStats {
-		if tr, ok := topTagByDate[normalizeDate(dailyStats[i].Date)]; ok {
-			dailyStats[i].TopTag = tr.Tag
-			dailyStats[i].TopTagColor = tr.TagColor
+	// 每天只留时长最多的 3 个（SQL 已按秒数降序，这里再兜一次底并截断）
+	for key, list := range tagsByDate {
+		sort.SliceStable(list, func(a, b int) bool { return list[a].Seconds > list[b].Seconds })
+		if len(list) > maxDailyTopTags {
+			list = list[:maxDailyTopTags]
 		}
+		tagsByDate[key] = list
+	}
+	for i := range dailyStats {
+		dailyStats[i].TopTags = tagsByDate[normalizeDate(dailyStats[i].Date)]
 	}
 
 	response := model.FocusSummaryResponse{
